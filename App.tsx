@@ -11,9 +11,10 @@ import { DocumentPreview } from './components/DocumentPreview';
 import { AIActionPanel } from './components/AIActionPanel';
 import { Button } from './components/Button';
 import { ApiKeyModal } from './components/ApiKeyModal';
-import { Download, ChevronRight, Wand2, FileText, CheckCircle, RefreshCw, Settings, AlertTriangle, Save, Trash2 } from 'lucide-react';
+import { Download, ChevronRight, Wand2, FileText, CheckCircle, RefreshCw, Settings, AlertTriangle, Save, Trash2, LogOut, User } from 'lucide-react';
 
 import { LockScreen } from './components/LockScreen';
+import { khktAuthService, AuthSnapshot } from './services/khktAuthService';
 
 // Helper: Truncate text dài cho AI prompt - giữ phần đầu (nội dung chính) và thông báo lược bớt
 const MAX_REF_DOCS_FOR_PROMPT = 80000; // ~80K ký tự tối đa cho tài liệu tham khảo trong prompt dàn ý
@@ -120,9 +121,14 @@ type PendingAction =
   | { kind: 'section'; step: GenerationStep };
 
 const App: React.FC = () => {
-  // Lock Screen State
-  const [isUnlocked, setIsUnlocked] = useState(false);
-  const [checkingAuth, setCheckingAuth] = useState(true);
+  // Auth, License & Single-Session State (Firebase Google/Email + SePay QR + Legacy Accounts)
+  const [authSnap, setAuthSnap] = useState<AuthSnapshot>(() => khktAuthService.getSnapshot());
+  const isUnlocked = authSnap.unlocked;
+  const checkingAuth = !authSnap.ready;
+
+  useEffect(() => {
+    return khktAuthService.subscribe(setAuthSnap);
+  }, []);
 
   // Session Restore State
   const [showRestoreModal, setShowRestoreModal] = useState(false);
@@ -138,11 +144,6 @@ const App: React.FC = () => {
 
   // Check LocalStorage on Mount
   useEffect(() => {
-    const authState = localStorage.getItem('khkt_app_unlocked');
-    if (authState === 'true') {
-      setIsUnlocked(true);
-    }
-
     const currentProv = apiKeyManager.getProvider();
     setProvider(currentProv);
 
@@ -183,8 +184,6 @@ const App: React.FC = () => {
       console.warn('Không thể đọc phiên đã lưu:', e);
       localStorage.removeItem(SESSION_SAVE_KEY);
     }
-
-    setCheckingAuth(false);
   }, []);
 
   const handleSaveApiKey = (_key: string | null, model: string, newProvider: AiProvider) => {
@@ -208,11 +207,9 @@ const App: React.FC = () => {
     }
   };
 
-  const handleLogin = (username: string) => {
-    localStorage.setItem('khkt_app_unlocked', 'true');
-    localStorage.setItem('khkt_logged_user', username);
-    setIsUnlocked(true);
-  };
+  const handleLogout = useCallback(() => {
+    void khktAuthService.signOut();
+  }, []);
 
   const [userInfo, setUserInfo] = useState<UserInfo>({
     projectTitle: '',
@@ -1285,11 +1282,16 @@ QUY TẮC ĐỊNH DẠNG:
   };
 
   if (checkingAuth) {
-    return <div className="h-screen w-screen bg-white flex items-center justify-center"></div>;
+    return (
+      <div className="h-screen w-screen bg-gradient-to-br from-teal-50 to-white flex flex-col items-center justify-center gap-3 text-teal-700">
+        <RefreshCw className="w-8 h-8 animate-spin" />
+        <p className="text-sm font-medium">Đang kiểm tra trạng thái đăng nhập...</p>
+      </div>
+    );
   }
 
   if (!isUnlocked) {
-    return <LockScreen onLogin={handleLogin} />;
+    return <LockScreen auth={authSnap} />;
   }
 
   return (
@@ -1369,8 +1371,26 @@ QUY TẮC ĐỊNH DẠNG:
         </div>
       )}
 
-      {/* Header Button for Settings */}
-      <div className="fixed top-4 right-4 z-50 flex items-center gap-3">
+      {/* Header Buttons for Account & Settings */}
+      <div className="fixed top-4 right-4 z-50 flex items-center gap-2">
+        <div className="flex items-center gap-1.5 px-3 py-2 bg-white/95 backdrop-blur-md rounded-xl shadow-lg border border-teal-100">
+          <User size={15} className="text-teal-600 shrink-0" />
+          <span
+            className="text-xs font-medium text-gray-700 max-w-[130px] truncate hidden md:inline"
+            title={authSnap.displayLabel}
+          >
+            {authSnap.displayLabel || 'Tài khoản'}
+          </span>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold text-gray-600 hover:text-red-600 hover:bg-red-50 transition-colors"
+            title="Đăng xuất tài khoản"
+          >
+            <LogOut size={14} />
+            <span className="hidden xl:inline">Đăng xuất</span>
+          </button>
+        </div>
         <button
           onClick={() => setShowApiModal(true)}
           className="flex items-center gap-2 px-3.5 py-2 bg-white/95 backdrop-blur-md rounded-xl shadow-lg border border-sky-200 hover:bg-sky-50 transition-all duration-200"
