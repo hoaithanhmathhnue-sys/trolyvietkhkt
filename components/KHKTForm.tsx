@@ -7,7 +7,9 @@ import { KHKT_FIELDS, FIELD_GROUPS, KHKT_LEVELS, RESEARCH_METHODS } from '../dat
 import { BookOpen, School, GraduationCap, PenTool, MapPin, Calendar, Users, Target, FileUp, Sparkles, Loader2, FileText, Search, X, ChevronDown, Beaker, FlaskConical, Lightbulb, AlertTriangle, Check } from 'lucide-react';
 import * as mammoth from 'mammoth';
 import * as pdfjsLib from 'pdfjs-dist';
-import { getFriendlyErrorMessage, initializeGeminiChat, sendSinglePromptStream } from '../services/geminiService';
+import { getFriendlyErrorMessage, getServerProxyStatus, sendSinglePromptStream } from '../services/geminiService';
+import { apiKeyManager } from '../services/apiKeyManager';
+import { AiProvider } from '../constants';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js`;
 
@@ -19,6 +21,7 @@ interface Props {
   isSubmitting: boolean;
   apiKey?: string;
   selectedModel?: string;
+  provider?: AiProvider;
 }
 
 const InputGroup: React.FC<{ label: string; icon: any; required?: boolean; action?: React.ReactNode; children: React.ReactNode }> = ({ label, icon: Icon, required, action, children }) => (
@@ -115,7 +118,13 @@ const RESEARCH_SUGGESTION_CONFIG: Record<ResearchSuggestionField, { label: strin
   },
 };
 
-export const KHKTForm: React.FC<Props> = ({ userInfo, onChange, onSubmit, onManualSubmit, isSubmitting, apiKey, selectedModel }) => {
+export const KHKTForm: React.FC<Props> = ({ userInfo, onChange, onSubmit, onManualSubmit, isSubmitting, apiKey, selectedModel, provider = 'gemini' }) => {
+  const hasAiAccess = () => {
+    if (provider === 'agent-platform') {
+      return Boolean(apiKey || apiKeyManager.getAgentPlatformKey());
+    }
+    return Boolean(apiKey || apiKeyManager.getAllKeys('gemini').length > 0 || getServerProxyStatus().available);
+  };
   const [mode, setMode] = useState<'ai' | 'manual'>('ai');
   const [manualContent, setManualContent] = useState('');
   const [isProcessingRefFiles, setIsProcessingRefFiles] = useState(false);
@@ -195,8 +204,8 @@ export const KHKTForm: React.FC<Props> = ({ userInfo, onChange, onSubmit, onManu
       setIdeaGenerationError('Vui lòng chọn lĩnh vực nghiên cứu trước khi yêu cầu AI gợi ý ý tưởng.');
       return;
     }
-    if (!apiKey) {
-      setIdeaGenerationError('Vui lòng nhập Gemini API Key trong phần Cài đặt trước khi dùng AI gợi ý ý tưởng.');
+    if (!hasAiAccess()) {
+      setIdeaGenerationError('Vui lòng nhập API Key trong phần Cài đặt trước khi dùng AI gợi ý ý tưởng.');
       return;
     }
 
@@ -207,8 +216,6 @@ export const KHKTForm: React.FC<Props> = ({ userInfo, onChange, onSubmit, onManu
     setSuggestedTitles([]);
 
     try {
-      initializeGeminiChat(apiKey, selectedModel);
-
       const currentYear = new Date().getFullYear();
       const prompt = `Bạn là chuyên gia hướng dẫn nghiên cứu Khoa học Kỹ thuật (KHKT) cho học sinh THPT và hiểu điều kiện triển khai thực tế tại trường phổ thông Việt Nam.
 
@@ -244,7 +251,7 @@ Không viết lời chào hoặc nội dung ngoài JSON.`;
       let fullText = '';
       await sendSinglePromptStream(prompt, chunk => {
         fullText += chunk;
-      });
+      }, selectedModel, provider);
 
       const parsedIdeas = parseJsonArrayResponse<SuggestedResearchIdea>(fullText).filter(item =>
         item &&
@@ -274,8 +281,8 @@ Không viết lời chào hoặc nội dung ngoài JSON.`;
   };
 
   const generateTitles = async () => {
-    if (!apiKey) {
-      setGenerationError('Vui lòng nhập Gemini API Key trong phần Cài đặt ở góc trên bên phải trang trước khi sử dụng tính năng này.');
+    if (!hasAiAccess()) {
+      setGenerationError('Vui lòng nhập API Key trong phần Cài đặt ở góc trên bên phải trang trước khi sử dụng tính năng này.');
       return;
     }
     if (!titleKeywords.trim()) {
@@ -292,8 +299,6 @@ Không viết lời chào hoặc nội dung ngoài JSON.`;
     setSuggestedTitles([]);
 
     try {
-      initializeGeminiChat(apiKey, selectedModel);
-
       const prompt = `Bạn là một chuyên gia Thẩm định khoa học thuộc Hội đồng Khoa học Kỹ thuật cấp Quốc gia, có tri thức sâu rộng về các lĩnh vực nghiên cứu và xu hướng khoa học mới nhất dành cho học sinh trung học.
 
 Hãy gợi ý 5 tên đề tài nghiên cứu Khoa học Kỹ thuật (KHKT) sáng tạo, mới mẻ, độc đáo và hoàn toàn KHÔNG trùng lặp, KHÔNG đạo văn từ các nghiên cứu phổ biến.
@@ -323,7 +328,7 @@ Hãy sinh 5 đề tài xuất sắc nhất cho học sinh.`;
       let fullText = '';
       await sendSinglePromptStream(prompt, (chunk) => {
         fullText += chunk;
-      });
+      }, selectedModel, provider);
 
       // Trích xuất JSON từ markdown block code
       const jsonRegex = /```json\s*([\s\S]*?)\s*```/;
@@ -382,8 +387,8 @@ Hãy sinh 5 đề tài xuất sắc nhất cho học sinh.`;
       setResearchSuggestionError('Vui lòng nhập hoặc chọn Tên đề tài KHKT trước khi dùng AI gợi ý.');
       return;
     }
-    if (!apiKey) {
-      setResearchSuggestionError('Vui lòng nhập Gemini API Key trong phần Cài đặt trước khi dùng AI gợi ý.');
+    if (!hasAiAccess()) {
+      setResearchSuggestionError('Vui lòng nhập API Key trong phần Cài đặt trước khi dùng AI gợi ý.');
       return;
     }
 
@@ -392,8 +397,6 @@ Hãy sinh 5 đề tài xuất sắc nhất cho học sinh.`;
     setResearchSuggestionError('');
 
     try {
-      initializeGeminiChat(apiKey, selectedModel);
-
       const prompt = `Bạn là chuyên gia hướng dẫn học sinh THPT thực hiện đề tài Khoa học Kỹ thuật.
 
 Hãy gợi ý nội dung cho mục "${config.label}" dựa trước hết vào TÊN ĐỀ TÀI sau:
@@ -416,7 +419,7 @@ Yêu cầu chung:
       let suggestion = '';
       await sendSinglePromptStream(prompt, chunk => {
         suggestion += chunk;
-      });
+      }, selectedModel, provider);
 
       const cleanedSuggestion = suggestion
         .replace(/^```(?:markdown|text)?\s*/i, '')

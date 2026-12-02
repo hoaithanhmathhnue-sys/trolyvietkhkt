@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { UserInfo, GenerationStep, GenerationState, DocumentSections } from './types';
-import { STEPS_INFO, KHKT_CHAPTER_PROMPT, DATA_INTEGRITY_RULE, DATA_PLACEHOLDER_TAG, GEMINI_MODELS, AGENT_PLATFORM_MODELS, AiProvider, DEFAULT_GEMINI_MODEL, DEFAULT_AGENT_PLATFORM_MODEL } from './constants';
-import { initializeGeminiChat, sendMessageStream, sendSinglePromptStream, getFriendlyErrorMessage, parseApiError, PartialStreamError, ThinkingLevel, setModelFallbackListener } from './services/geminiService';
+import { STEPS_INFO, KHKT_CHAPTER_PROMPT, DATA_INTEGRITY_RULE, DATA_PLACEHOLDER_TAG, GEMINI_MODELS, AGENT_PLATFORM_MODELS, AiProvider, DEFAULT_GEMINI_MODEL, DEFAULT_AGENT_PLATFORM_MODEL, GEMINI_MODEL_STORAGE_KEY, LEGACY_GEMINI_MODEL_STORAGE_KEYS } from './constants';
+import { initializeGeminiChat, sendMessageStream, sendSinglePromptStream, getFriendlyErrorMessage, PartialStreamError, ThinkingLevel, setModelFallbackListener, setOnKeyChanged, checkServerProxyAvailable, getServerProxyStatus } from './services/geminiService';
 import { apiKeyManager } from './services/apiKeyManager';
 import { confirmDataIntegrity } from './services/integrityCheck';
 import { PageSectionKey, parsePageLimit, allocatePages } from './services/pageAllocation';
@@ -57,15 +57,6 @@ const summarizeSections = (sections: DocumentSections, steps: GenerationStep[], 
     if (kept.length > 0) parts.push(`[${STEPS_INFO[step]?.label}]\n${kept.join('\n')}`);
   }
   return truncateForPrompt(parts.join('\n\n'), maxChars);
-};
-
-// Lỗi gắn với API key => đánh dấu key và xoay sang key khác
-const KEY_LEVEL_ERRORS = new Set(['QUOTA_EXCEEDED', 'RATE_LIMIT', 'INVALID_API_KEY', 'PERMISSION_DENIED']);
-const KEY_ROTATION_REASON_TEXT: Record<string, string> = {
-  QUOTA_EXCEEDED: 'đã hết lượt sử dụng',
-  RATE_LIMIT: 'đang bị giới hạn tốc độ',
-  INVALID_API_KEY: 'không hợp lệ',
-  PERMISSION_DENIED: 'không có quyền',
 };
 
 const STEP_PAGE_KEY: Partial<Record<GenerationStep, PageSectionKey>> = {
@@ -139,30 +130,50 @@ const App: React.FC = () => {
   // API Key State
   const [provider, setProvider] = useState<AiProvider>(() => apiKeyManager.getProvider());
   const [apiKey, setApiKey] = useState('');
+  const [keyPoolCount, setKeyPoolCount] = useState<number>(() => apiKeyManager.getAllKeys().length);
+  const [serverProxyAvailable, setServerProxyAvailable] = useState<boolean>(false);
   const [showApiModal, setShowApiModal] = useState(false);
   const [selectedModel, setSelectedModel] = useState(DEFAULT_GEMINI_MODEL);
 
-  // Check LocalStorage on Mount
+  // Check LocalStorage & Migration v4 on Mount
   useEffect(() => {
+    LEGACY_GEMINI_MODEL_STORAGE_KEYS.forEach(k => localStorage.removeItem(k));
     const currentProv = apiKeyManager.getProvider();
     setProvider(currentProv);
 
-    const activeKey = apiKeyManager.getActiveKey(currentProv);
-    const savedModel = localStorage.getItem('selected_model');
-    const validModels = currentProv === 'agent-platform' ? AGENT_PLATFORM_MODELS : GEMINI_MODELS;
+    const activeKey = currentProv === 'agent-platform'
+      ? apiKeyManager.getAgentPlatformKey()
+      : (apiKeyManager.getActiveKey('gemini') || '');
+    const savedModel = localStorage.getItem(GEMINI_MODEL_STORAGE_KEY);
+    const validModels: readonly string[] = currentProv === 'agent-platform' ? AGENT_PLATFORM_MODELS : GEMINI_MODELS;
     const defaultModel = currentProv === 'agent-platform' ? DEFAULT_AGENT_PLATFORM_MODEL : DEFAULT_GEMINI_MODEL;
+    const resolvedModel = savedModel && validModels.includes(savedModel) ? savedModel : defaultModel;
+
+    setSelectedModel(resolvedModel);
+    localStorage.setItem(GEMINI_MODEL_STORAGE_KEY, resolvedModel);
+    setKeyPoolCount(apiKeyManager.getAllKeys('gemini').length);
 
     if (activeKey) {
       setApiKey(activeKey);
-    } else {
-      setShowApiModal(true);
+      initializeGeminiChat(activeKey, resolvedModel, currentProv);
     }
 
-    if (savedModel && (validModels as readonly string[]).includes(savedModel)) {
-      setSelectedModel(savedModel);
-    } else {
-      setSelectedModel(defaultModel);
-    }
+    // Kiểm tra Server Proxy ngầm (/api/gemini) trước khi buộc hiện modal
+    checkServerProxyAvailable().then(status => {
+      setServerProxyAvailable(status.available);
+      if (!activeKey && !(currentProv === 'gemini' && status.available)) {
+        setShowApiModal(true);
+      }
+    });
+
+    // Đồng bộ state mỗi khi geminiService tự động xoay sang key mới
+    setOnKeyChanged((newKey, changedProvider) => {
+      if (changedProvider === latest.current.provider) {
+        latest.current.apiKey = newKey;
+        setApiKey(newKey);
+      }
+      setKeyPoolCount(apiKeyManager.getAllKeys('gemini').length);
+    });
 
     // Kiểm tra phiên làm việc đã lưu
     try {
@@ -184,24 +195,25 @@ const App: React.FC = () => {
       console.warn('Không thể đọc phiên đã lưu:', e);
       localStorage.removeItem(SESSION_SAVE_KEY);
     }
+
+    return () => setOnKeyChanged(null);
   }, []);
 
-  const handleSaveApiKey = (_key: string | null, model: string, newProvider: AiProvider) => {
-    // ApiKeyModal đã ghi key vào apiKeyManager; key null = dùng kho key hệ thống
+  const handleSaveApiKey = (key: string | null, model: string, newProvider: AiProvider) => {
     apiKeyManager.setProvider(newProvider);
     setProvider(newProvider);
 
-    const activeKey = apiKeyManager.getActiveKey(newProvider) || '';
-    localStorage.setItem('selected_model', model);
+    const activeKey = newProvider === 'agent-platform'
+      ? (key || apiKeyManager.getAgentPlatformKey())
+      : (key || apiKeyManager.getActiveKey('gemini', model) || '');
+    localStorage.setItem(GEMINI_MODEL_STORAGE_KEY, model);
 
     setApiKey(activeKey);
+    setKeyPoolCount(apiKeyManager.getAllKeys('gemini').length);
     setSelectedModel(model);
     setShowApiModal(false);
 
-    // Luôn khởi tạo lại để các lần gọi sau dùng đúng key/model/provider vừa chọn
-    if (activeKey) {
-      initializeGeminiChat(activeKey, model, newProvider);
-    }
+    initializeGeminiChat(activeKey, model, newProvider);
     if (state.error) {
       setState(prev => ({ ...prev, error: null }));
     }
@@ -283,7 +295,9 @@ const App: React.FC = () => {
   useEffect(() => {
     setModelFallbackListener(event => {
       if (event.type === 'switch') {
-        setFallbackNotice(`Đang tự động chuyển từ ${event.from} sang ${event.to} (do ${event.from} ${event.reason})...`);
+        setFallbackNotice(`🔄 Đang tự động chuyển từ ${event.from} sang ${event.to} (do ${event.from} ${event.reason})...`);
+      } else if (event.type === 'notice') {
+        setFallbackNotice(event.message);
       } else {
         setFallbackNotice(null);
       }
@@ -368,8 +382,10 @@ const App: React.FC = () => {
 
       // Khởi tạo AI theo đúng provider/key đang chọn (không mặc định 'gemini')
       const currentProv = apiKeyManager.getProvider();
-      const activeKey = apiKeyManager.getActiveKey(currentProv);
-      const savedModel = localStorage.getItem('selected_model');
+      const activeKey = currentProv === 'agent-platform'
+        ? apiKeyManager.getAgentPlatformKey()
+        : (apiKeyManager.getActiveKey('gemini') || '');
+      const savedModel = localStorage.getItem(GEMINI_MODEL_STORAGE_KEY);
       if (activeKey) {
         initializeGeminiChat(activeKey, savedModel || undefined, currentProv);
       }
@@ -647,8 +663,16 @@ CHỈ viết phần được giao ở trên. Không nhắc lại các phần kh�
 
   const ensureApiKey = (): boolean => {
     const { apiKey: key, provider: prov } = latest.current;
-    const activeKey = key || apiKeyManager.getActiveKey(prov);
-    if (!activeKey) {
+    if (prov === 'agent-platform') {
+      const agentKey = key || apiKeyManager.getAgentPlatformKey();
+      if (!agentKey) {
+        setShowApiModal(true);
+        return false;
+      }
+      return true;
+    }
+    const activeKey = key || apiKeyManager.getActiveKey('gemini') || apiKeyManager.getAllKeys('gemini')[0]?.key;
+    if (!activeKey && !getServerProxyStatus().available) {
       setShowApiModal(true);
       return false;
     }
@@ -656,39 +680,20 @@ CHỈ viết phần được giao ở trên. Không nhắc lại các phần kh�
   };
 
   /**
-   * Gửi prompt; nếu lỗi do key (hết quota, key sai, bị từ chối quyền) thì đánh dấu key đó
-   * và thử lại ngay với key kế tiếp CỦA CÙNG PROVIDER. onText nhận toàn văn tích luỹ.
+   * Gửi prompt qua cơ chế xoay vòng 2 tầng (Multi-Key × 6 Model Free Tier + Server Proxy + Short RPM Wait)
+   * đã tích hợp sẵn trong geminiService.ts. onText nhận toàn văn tích luỹ.
    */
   const streamWithKeyRotation = async (prompt: string, onText: (fullText: string) => void, useSearch: boolean): Promise<string> => {
     const { provider: prov, selectedModel: model } = latest.current;
-    let key: string | null = latest.current.apiKey || apiKeyManager.getActiveKey(prov);
-    const triedKeys = new Set<string>();
+    const activeKey = prov === 'agent-platform'
+      ? (latest.current.apiKey || apiKeyManager.getAgentPlatformKey())
+      : (latest.current.apiKey || apiKeyManager.getActiveKey('gemini', model) || '');
 
-    while (key) {
-      triedKeys.add(key);
-      initializeGeminiChat(key, model, prov);
-      let text = '';
-      try {
-        const send = useSearch ? sendMessageStream : sendSinglePromptStream;
-        // Mọi tác vụ đi qua đây đều là sinh nội dung chính (dàn ý, chương, phụ lục) => MEDIUM
-        return await send(prompt, chunk => { text += chunk; onText(text); }, model, prov, { thinkingLevel: ThinkingLevel.MEDIUM });
-      } catch (error: any) {
-        if (error instanceof PartialStreamError) throw error;
-        const errorType = parseApiError(error);
-        if (!KEY_LEVEL_ERRORS.has(errorType)) throw error;
-
-        const rotation = apiKeyManager.markKeyError(key, errorType, prov);
-        if (!rotation.success || !rotation.newKey || triedKeys.has(rotation.newKey)) throw error;
-
-        console.log(`🔄 Tự động xoay key (${errorType}): ${rotation.message}`);
-        setFallbackNotice(`Đang tự động chuyển sang API key dự phòng (key ${apiKeyManager.maskKey(key)} ${KEY_ROTATION_REASON_TEXT[errorType] || 'gặp lỗi'})...`);
-        key = rotation.newKey;
-        latest.current.apiKey = key;
-        setApiKey(key);
-        onText('');
-      }
-    }
-    throw new Error('Không có API Key khả dụng. Vui lòng nhập API key trong phần Cài đặt.');
+    initializeGeminiChat(activeKey, model, prov);
+    let text = '';
+    const send = useSearch ? sendMessageStream : sendSinglePromptStream;
+    // Mọi tác vụ đi qua đây đều là sinh nội dung chính (dàn ý, chương, phụ lục) => MEDIUM
+    return await send(prompt, chunk => { text += chunk; onText(text); }, model, prov, { thinkingLevel: ThinkingLevel.MEDIUM });
   };
 
   const errorMessageOf = (error: any) => error?.message || String(error) || "Đã xảy ra lỗi.";
@@ -806,18 +811,20 @@ Hãy viết lại TOÀN BỘ dàn ý theo yêu cầu trên, vẫn đúng cấu t
   // Nút "Thử lại": chạy lại đúng thao tác vừa lỗi, với key còn hoạt động
   const retryLastAction = () => {
     const { provider: prov, selectedModel: model } = latest.current;
-    let key = apiKeyManager.getActiveKey(prov);
-    if (!key) {
-      apiKeyManager.resetAllKeys(prov);
-      key = apiKeyManager.getActiveKey(prov);
+    let key = prov === 'agent-platform'
+      ? apiKeyManager.getAgentPlatformKey()
+      : apiKeyManager.getActiveKey('gemini', model);
+    if (!key && prov === 'gemini') {
+      apiKeyManager.resetAllKeys('gemini');
+      key = apiKeyManager.getActiveKey('gemini', model);
     }
-    if (!key) {
+    if (!key && !(prov === 'gemini' && getServerProxyStatus().available)) {
       setShowApiModal(true);
       return;
     }
-    latest.current.apiKey = key;
-    setApiKey(key);
-    initializeGeminiChat(key, model, prov);
+    latest.current.apiKey = key || '';
+    setApiKey(key || '');
+    initializeGeminiChat(key || '', model, prov);
     setState(prev => ({ ...prev, error: null }));
 
     const action = lastActionRef.current;
@@ -1300,7 +1307,7 @@ QUY TẮC ĐỊNH DẠNG:
         isOpen={showApiModal}
         onSave={handleSaveApiKey}
         onClose={() => setShowApiModal(false)}
-        isDismissible={!!apiKey}
+        isDismissible={!!apiKey || serverProxyAvailable}
         currentProvider={provider}
       />
 
@@ -1401,7 +1408,13 @@ QUY TẮC ĐỊNH DẠNG:
             <div className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
               <span>{provider === 'agent-platform' ? '🤖 Agent Platform' : '🌐 Gemini AI'}</span>
               <span className={`px-1.5 py-0.5 text-[10px] rounded ${provider === 'agent-platform' ? 'bg-emerald-100 text-emerald-800 font-semibold' : 'bg-sky-100 text-sky-800 font-semibold'}`}>
-                {provider === 'agent-platform' ? 'Agent API' : 'Gemini'}
+                {provider === 'agent-platform'
+                  ? 'Agent API'
+                  : keyPoolCount > 0
+                    ? `${keyPoolCount} key xoay vòng`
+                    : serverProxyAvailable
+                      ? 'Server Proxy'
+                      : 'Chưa có key'}
               </span>
             </div>
             <div className="text-[10px] text-gray-500 font-mono">{selectedModel}</div>
@@ -1524,6 +1537,7 @@ QUY TẮC ĐỊNH DẠNG:
               isSubmitting={state.isStreaming}
               apiKey={apiKey}
               selectedModel={selectedModel}
+              provider={provider}
             />
           </div>
         ) : (

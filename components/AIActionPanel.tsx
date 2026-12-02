@@ -22,7 +22,8 @@ import {
   Volume2
 } from 'lucide-react';
 import { GenerationStep, KHKTProjectInfo } from '../types';
-import { sendSinglePromptStream, ThinkingLevel } from '../services/geminiService';
+import { sendSinglePromptStream, ThinkingLevel, getServerProxyStatus } from '../services/geminiService';
+import { apiKeyManager } from '../services/apiKeyManager';
 import { AiProvider, DATA_INTEGRITY_RULE, DATA_PLACEHOLDER_TAG } from '../constants';
 
 interface AIActionPanelProps {
@@ -205,9 +206,17 @@ export const AIActionPanel: React.FC<AIActionPanelProps> = ({
     'Tài liệu tham khảo'
   ];
 
+  const hasAiAccess = () => {
+    const activeProv = provider || 'gemini';
+    if (activeProv === 'agent-platform') {
+      return Boolean(apiKey || apiKeyManager.getAgentPlatformKey());
+    }
+    return Boolean(apiKey || apiKeyManager.getAllKeys('gemini').length > 0 || getServerProxyStatus().available);
+  };
+
   // Hàm gọi API sinh nội dung
   const handleGenerateContent = async (isRegen = false) => {
-    if (!apiKey) {
+    if (!hasAiAccess()) {
       setError('Vui lòng cấu hình API Key trong mục Cài đặt.');
       return;
     }
@@ -266,7 +275,7 @@ BẮT ĐẦU VIẾT:
 
   // Hàm gọi API cải thiện văn bản
   const handleImproveText = async (action: string, actionLabel: string) => {
-    if (!apiKey) {
+    if (!hasAiAccess()) {
       setError('Vui lòng cấu hình API Key trong mục Cài đặt.');
       return;
     }
@@ -368,7 +377,7 @@ Hãy trả về đoạn văn bản đã chỉnh sửa hoàn chỉnh dưới dạ
 
   // Hàm gọi API kiểm tra chất lượng
   const handleQualityCheck = async () => {
-    if (!apiKey) {
+    if (!hasAiAccess()) {
       setError('Vui lòng cấu hình API Key trong mục Cài đặt.');
       return;
     }
@@ -479,7 +488,7 @@ BẮT ĐẦU TRẢ VỀ JSON:
 
   // Hàm tự động thực thi các hành động cải tiến từ Quality Checker
   const handleApplyAutoFix = async (actionType: string, detail: string) => {
-    if (!apiKey) return;
+    if (!hasAiAccess()) return;
     setIsLoading(true);
     setError(null);
 

@@ -4,55 +4,57 @@
 
 export type AiProvider = 'gemini' | 'agent-platform';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.6-flash';
-// Dòng 2.5 đã bị Google giới hạn (chỉ tài khoản từng dùng mới gọi được) => không dùng làm mặc định nữa
-export const DEFAULT_AGENT_PLATFORM_MODEL = 'gemini-3.6-flash';
-
+// Chuẩn hóa Model & Storage Migration theo api.md v5.0 (24/11/2026)
+export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_AGENT_PLATFORM_MODEL = 'gemini-3-flash-preview';
 export const MODEL_NAME = DEFAULT_GEMINI_MODEL;
 
-// gemini-3.5-flash đã deprecated (08/10/2026, tự chuyển sang 3.6-flash); gemini-3.7-flash chuyển sang 3.8-flash
+export const GEMINI_MODEL_STORAGE_KEY = 'gemini_model_id_v4';
+export const LEGACY_GEMINI_MODEL_STORAGE_KEYS: readonly string[] = [
+   'gemini_model_id_v38',
+   'GEMINI_MODEL_ID',
+   'selected_model',
+];
+
+export const isGemini3Or4 = (model: string): boolean => /^gemini-[34]/i.test((model || '').trim());
+export const isLiteModel = (model: string): boolean => /flash-lite/i.test((model || '').trim());
+
+// 6 model MIỄN PHÍ (Free Tier) ổn định, KHÔNG trùng auto-route, KHÔNG chứa model đã deprecated/shutdown
 export const GEMINI_MODELS = [
-   'gemini-3.6-flash',
+   'gemini-4-hydrogen',
    'gemini-3.8-flash',
    'gemini-3.5-flash-lite',
+   'gemini-3.6-flash',
    'gemini-3.1-flash-lite',
-   'gemini-flash-latest',
-   'gemini-3.1-pro-preview',
-   'gemini-2.5-flash',
-   'gemini-2.5-pro'
+   'gemini-3-flash-preview',
 ] as const;
 
+// Danh sách Model Agent Platform Express Mode (11/2026)
 export const AGENT_PLATFORM_MODELS = [
-   'gemini-3.6-flash',
-   'gemini-3.8-flash',
-   'gemini-3.5-flash-lite',
-   'gemini-3.1-flash-lite',
+   'gemini-3-flash-preview',
    'gemini-2.5-flash',
    'gemini-2.5-flash-lite',
    'gemini-2.5-pro',
-   'gemini-3.1-pro-preview'
+   'gemini-3.1-pro-preview',
 ] as const;
 
-// Thứ tự thử khi model đang chọn lỗi (quá tải / không tồn tại / không có quyền với model đó)
+// Chuỗi fallback Free Tier (Gemini API) — mỗi model có hạn mức RPM/RPD độc lập
 export const GEMINI_FALLBACK_MODELS = [
-   'gemini-3.6-flash',
+   'gemini-4-hydrogen',
    'gemini-3.8-flash',
    'gemini-3.5-flash-lite',
+   'gemini-3.6-flash',
    'gemini-3.1-flash-lite',
-   'gemini-flash-latest',
-   'gemini-2.5-flash'
+   'gemini-3-flash-preview',
 ] as const;
 
 export const AGENT_PLATFORM_FALLBACK_MODELS = [
-   'gemini-3.6-flash',
-   'gemini-3.8-flash',
-   'gemini-3.5-flash-lite',
-   'gemini-3.1-flash-lite',
+   'gemini-3-flash-preview',
    'gemini-2.5-flash',
-   'gemini-2.5-flash-lite'
+   'gemini-2.5-flash-lite',
 ] as const;
 
-export const FALLBACK_MODELS = [...GEMINI_FALLBACK_MODELS];
+export const FALLBACK_MODELS: string[] = [...GEMINI_FALLBACK_MODELS];
 
 export const MODEL_DISPLAY_ORDER = [...GEMINI_MODELS];
 
@@ -60,68 +62,93 @@ export interface ModelInfo {
    name: string;
    description: string;
    isDefault?: boolean;
+   isFree?: boolean;
+   badge?: string;
    access?: 'free-and-paid' | 'paid-only';
    status?: 'stable' | 'preview' | 'retiring';
    priceNote?: string;
 }
 
 export const MODEL_INFO: Record<string, ModelInfo> = {
-   'gemini-3.6-flash': {
-      name: 'Gemini 3.6 Flash',
-      description: 'Mạnh mẽ trong logic lập trình, lập luận đa bước (Model mặc định)',
+   'gemini-4-hydrogen': {
+      name: 'Gemini 4 Hydrogen',
+      description: 'Thế hệ 4 mới nhất (GA 11/2026), miễn phí, giảm >5x ảo giác/bịa số liệu, viết đề tài KHKT sắc bén nhất',
       isDefault: true,
+      isFree: true,
+      badge: 'Mới • Mặc định',
       access: 'free-and-paid',
       status: 'stable'
-   },
-   'gemini-3.1-pro-preview': {
-      name: 'Gemini 3.1 Pro Preview',
-      description: 'Suy luận sâu cho lập đề cương, viết báo cáo dài và phản biện đề tài KHKT',
-      access: 'paid-only',
-      status: 'preview',
-      priceNote: 'Chỉ dùng được khi dự án Google AI đã bật thanh toán; giá Standard từ 2 USD input và 12 USD output cho mỗi 1 triệu token.'
    },
    'gemini-3.8-flash': {
       name: 'Gemini 3.8 Flash',
-      description: 'Model Flash mới nhất, cân bằng chất lượng và tốc độ',
-      access: 'free-and-paid',
-      status: 'stable'
-   },
-   'gemini-flash-latest': {
-      name: 'Gemini Flash (latest)',
-      description: 'Bí danh luôn trỏ tới bản Flash ổn định mới nhất của Google',
+      description: 'Dự phòng ưu tiên #2 (GA 09/2026), miễn phí, chất lượng cao & rất ổn định cho báo cáo dài',
+      isFree: true,
+      badge: 'Miễn phí',
       access: 'free-and-paid',
       status: 'stable'
    },
    'gemini-3.5-flash-lite': {
-      name: 'Gemini 3.5 Flash Lite',
-      description: 'Nhanh nhất, rẻ nhất cho tác vụ thông thường',
+      name: 'Gemini 3.5 Flash-Lite',
+      description: 'Nhanh nhất (GA 07/2026), miễn phí, chịu tải cực cao & quota rộng cho giờ cao điểm',
+      isFree: true,
+      badge: 'Siêu nhanh',
+      access: 'free-and-paid',
+      status: 'stable'
+   },
+   'gemini-3.6-flash': {
+      name: 'Gemini 3.6 Flash',
+      description: 'Cân bằng hiệu năng và lập luận đa bước (GA 07/2026), miễn phí, có hạn mức riêng biệt',
+      isFree: true,
+      badge: 'Miễn phí',
       access: 'free-and-paid',
       status: 'stable'
    },
    'gemini-3.1-flash-lite': {
-      name: 'Gemini 3.1 Flash Lite',
-      description: 'Hiệu quả cho các tác vụ cần tốc độ',
+      name: 'Gemini 3.1 Flash-Lite',
+      description: 'Nhẹ, ổn định, miễn phí, tách riêng hạn mức dự phòng',
+      isFree: true,
+      badge: 'Lite',
       access: 'free-and-paid',
       status: 'stable'
    },
+   'gemini-3-flash-preview': {
+      name: 'Gemini 3 Flash (Preview)',
+      description: 'Tốc độ cao, miễn phí (Gemini API) và là mặc định cho Agent Platform Express Mode',
+      isDefault: true,
+      isFree: true,
+      badge: 'Preview',
+      access: 'free-and-paid',
+      status: 'preview'
+   },
    'gemini-2.5-flash': {
       name: 'Gemini 2.5 Flash',
-      description: 'Chỉ dùng được với tài khoản đã từng dùng model này (Google giới hạn từ 18/09/2026)',
+      description: 'Tương thích Agent Platform Express Mode, cân bằng tốc độ và chất lượng',
+      badge: 'Ổn định',
       access: 'free-and-paid',
-      status: 'retiring'
+      status: 'stable'
    },
    'gemini-2.5-flash-lite': {
-      name: 'Gemini 2.5 Flash Lite',
-      description: 'Phiên bản nhẹ dòng 2.5; có thể bị giới hạn với tài khoản mới',
+      name: 'Gemini 2.5 Flash-Lite',
+      description: 'Nhanh, nhẹ và ổn định trên Agent Platform Express Mode',
+      badge: 'Lite',
       access: 'free-and-paid',
-      status: 'retiring'
+      status: 'stable'
    },
    'gemini-2.5-pro': {
       name: 'Gemini 2.5 Pro',
-      description: 'Suy luận phức tạp và xử lý tài liệu dài; chỉ giữ để tương thích tạm thời',
-      access: 'free-and-paid',
-      status: 'retiring',
-      priceNote: 'Google đã giới hạn dòng 2.5 cho tài khoản từng sử dụng; key mới có thể bị từ chối. Nên ưu tiên Gemini 3.1 Pro Preview cho tác vụ Pro mới.'
+      description: 'Suy luận phức tạp và xử lý tài liệu dài trên Agent Platform Express Mode',
+      badge: 'Pro',
+      access: 'paid-only',
+      status: 'stable',
+      priceNote: 'Dùng trên Agent Platform Express Mode (yêu cầu tài khoản có quyền gọi dòng Pro).'
+   },
+   'gemini-3.1-pro-preview': {
+      name: 'Gemini 3.1 Pro Preview',
+      description: 'Suy luận sâu thế hệ 3.1 cho lập đề cương, phản biện và báo cáo dài (Agent Platform)',
+      badge: 'Pro',
+      access: 'paid-only',
+      status: 'preview',
+      priceNote: 'Chỉ dùng được khi dự án Google Cloud đã bật thanh toán/quyền Pro.'
    }
 };
 
