@@ -691,9 +691,26 @@ CHỈ viết phần được giao ở trên. Không nhắc lại các phần kh�
 
     initializeGeminiChat(activeKey, model, prov);
     let text = '';
+    let lastFlush = 0;
+    const FLUSH_INTERVAL_MS = 120;
     const send = useSearch ? sendMessageStream : sendSinglePromptStream;
     // Mọi tác vụ đi qua đây đều là sinh nội dung chính (dàn ý, chương, phụ lục) => MEDIUM
-    return await send(prompt, chunk => { text += chunk; onText(text); }, model, prov, { thinkingLevel: ThinkingLevel.MEDIUM });
+    const result = await send(
+      prompt,
+      chunk => {
+        text += chunk;
+        const now = Date.now();
+        if (now - lastFlush >= FLUSH_INTERVAL_MS) {
+          lastFlush = now;
+          onText(text);
+        }
+      },
+      model,
+      prov,
+      { thinkingLevel: ThinkingLevel.MEDIUM }
+    );
+    if (result) onText(result);
+    return result;
   };
 
   const errorMessageOf = (error: any) => error?.message || String(error) || "Đã xảy ra lỗi.";

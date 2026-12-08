@@ -420,7 +420,78 @@ const FALLBACK_REASON_TEXT: Record<string, string> = {
 };
 
 const MAX_AUTO_WAIT_RPM_MS = 35_000;
+const FIRST_CHUNK_TIMEOUT_MS = 90_000;
+const INTER_CHUNK_TIMEOUT_MS = 60_000;
+const TOTAL_STREAM_TIMEOUT_MS = 600_000;
+const MAX_CONTINUATION_ROUNDS = 2;
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+const createTimeout = (
+  ms: number,
+  label: string,
+  onTimeout?: () => void
+): { promise: Promise<never>; clear: () => void } => {
+  let timerId: ReturnType<typeof setTimeout>;
+  const promise = new Promise<never>((_, reject) => {
+    timerId = setTimeout(() => {
+      try { onTimeout?.(); } catch { /* ignore */ }
+      reject(new Error(`⏰ Timeout: ${label} (${Math.round(ms / 1000)}s). Vui lòng thử lại.`));
+    }, ms);
+  });
+  return { promise, clear: () => clearTimeout(timerId) };
+};
+
+const isToolsConfigError = (error: any): boolean => {
+  const msg = String(error?.message || '').toLowerCase();
+  return msg.includes('tool') || msg.includes('google_search') || msg.includes('googlesearch');
+};
+
+const shouldAutoContinueOutput = (text: string, finishReason?: string): boolean => {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return false;
+  const reason = (finishReason || '').toUpperCase();
+  if (reason === 'MAX_TOKENS' || reason === 'LENGTH') return true;
+  if (reason && reason !== 'STOP' && reason !== 'FINISH_REASON_UNSPECIFIED') return false;
+
+  const fenceMatches = trimmed.match(/```/g);
+  if (fenceMatches && fenceMatches.length % 2 === 1) return true;
+
+  const lastLine = trimmed.split(/\r?\n/).filter(l => l.trim().length > 0).pop()?.trim() || '';
+  if (/^\|[\s\-:|]+$/.test(lastLine)) return true;
+  if (lastLine.startsWith('|') && !lastLine.endsWith('|')) return true;
+  if (/[,;:(\[-–—]$/.test(lastLine)) return true;
+  if (!reason && trimmed.length >= 250 && !/[.!?…"”»)\]*]$/.test(lastLine)) return true;
+
+  return false;
+};
+
+const computeContinuationDelta = (existing: string, continuation: string): string => {
+  if (!continuation) return '';
+  const cleanCont = continuation.replace(/^\s*(?:tiếp tục|phần tiếp theo)[:\-\s]*/i, '');
+  if (!cleanCont) return '';
+  const maxOverlap = Math.min(160, existing.length, cleanCont.length);
+  for (let len = maxOverlap; len >= 8; len--) {
+    if (existing.endsWith(cleanCont.slice(0, len))) {
+      return cleanCont.slice(len);
+    }
+  }
+  const needsSpace =
+    existing.length > 0 &&
+    !/[\s\n]$/.test(existing) &&
+    !/^[\s\n.,;:!?)\]}]/.test(cleanCont);
+  return needsSpace ? ` ${cleanCont}` : cleanCont;
+};
+
+const getSoonestCooldownAcrossModels = (models: string[]): number | null => {
+  let soonest: number | null = null;
+  for (const m of models) {
+    const cd = apiKeyManager.getSoonestCooldownMs(m, 'gemini');
+    if (cd !== null && cd > 0 && (soonest === null || cd < soonest)) {
+      soonest = cd;
+    }
+  }
+  return soonest;
+};
 
 // ═══════════════════════════════════════════════════════════
 // SERVER PROXY HELPERS (/api/gemini)
@@ -431,7 +502,9 @@ const buildProxyBody = (model: string, contents: any, config: any, stream: boole
     : Array.isArray(contents)
       ? contents
       : [contents];
-  const { systemInstruction, tools, ...generationConfig } = config || {};
+  const { systemInstruction, tools, abortSignal: _abortSignal, httpOptions: _httpOptions, ...generationConfig } = config || {};
+  void _abortSignal;
+  void _httpOptions;
   return {
     model,
     contents: normalizedContents,
@@ -472,12 +545,24 @@ const callServerProxyStream = async (
   contents: any,
   config: any,
   onChunk: (text: string) => void
-): Promise<string> => {
-  const res = await fetch('/api/gemini', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(buildProxyBody(model, contents, config, true)),
-  });
+): Promise<{ text: string; finishReason?: string }> => {
+  const attemptAbort = new AbortController();
+  const connectTimeout = createTimeout(FIRST_CHUNK_TIMEOUT_MS, `Kết nối Server Proxy tới ${model}`, () => attemptAbort.abort());
+  let res: Response;
+  try {
+    res = await Promise.race([
+      fetch('/api/gemini', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildProxyBody(model, contents, config, true)),
+        signal: attemptAbort.signal,
+      }),
+      connectTimeout.promise,
+    ]);
+  } finally {
+    connectTimeout.clear();
+  }
+
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     const err: any = new Error(errText || `Server proxy got status: ${res.status}`);
@@ -490,37 +575,61 @@ const callServerProxyStream = async (
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let fullResponse = '';
+  let receivedFirstChunk = false;
+  let finishReason: string | undefined;
+  const totalTimeout = createTimeout(TOTAL_STREAM_TIMEOUT_MS, `Tổng thời gian stream từ ${model}`, () => attemptAbort.abort());
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const jsonStr = line.slice(5).trim();
+    if (!jsonStr || jsonStr === '[DONE]') return;
+    try {
+      const parsed = JSON.parse(jsonStr);
+      const reason = parsed?.candidates?.[0]?.finishReason;
+      if (reason) finishReason = String(reason);
+      const text = extractTextFromRestPayload(parsed);
+      if (text) {
+        receivedFirstChunk = true;
+        const cleanText = sanitizeAIOutput(text);
+        onChunk(cleanText);
+        fullResponse += cleanText;
+      }
+    } catch {
+      // Bỏ qua frame SSE không đầy đủ
+    }
+  };
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      const timeoutMs = receivedFirstChunk ? INTER_CHUNK_TIMEOUT_MS : FIRST_CHUNK_TIMEOUT_MS;
+      const chunkTimeout = createTimeout(timeoutMs, `Chờ phản hồi từ ${model}`, () => attemptAbort.abort());
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await Promise.race([reader.read(), chunkTimeout.promise, totalTimeout.promise]);
+      } finally {
+        chunkTimeout.clear();
+      }
+      if (readResult.done) break;
+      buffer += decoder.decode(readResult.value, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
-
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const jsonStr = line.slice(5).trim();
-        if (!jsonStr || jsonStr === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(jsonStr);
-          const text = extractTextFromRestPayload(parsed);
-          if (text) {
-            const cleanText = sanitizeAIOutput(text);
-            onChunk(cleanText);
-            fullResponse += cleanText;
-          }
-        } catch {
-          // Bỏ qua frame SSE không đầy đủ
-        }
+        processLine(rawLine);
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split(/\r?\n/)) {
+        processLine(rawLine);
       }
     }
   } finally {
+    totalTimeout.clear();
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
-  return fullResponse;
+  return { text: fullResponse, finishReason };
 };
 
 // Lấy danh sách key ứng viên theo provider & model
@@ -562,12 +671,17 @@ const streamWithFallback = async (
     throw new Error("Không có API Key. Vui lòng nhập API key trong phần Cài đặt.");
   }
 
-  const executePass = async (): Promise<string> => {
+  const executeSingleTurn = async (
+    requestContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>,
+    turnOnChunk: (text: string) => void,
+    turnUseSearch: boolean,
+    turnLabel: string
+  ): Promise<{ text: string; finishReason?: string }> => {
     const modelsToTry = getOrderedModels(selectedModel, provider);
     let lastError: any = null;
     let preferredKey = currentProvider === provider ? currentApiKey : null;
 
-    console.log(`🚀 [${options.label}] (${provider}, thinking ${options.thinkingLevel}${useSearch ? ', search' : ''}) thử ${modelsToTry.length} model: ${modelsToTry.join(' → ')}`);
+    console.log(`🚀 [${turnLabel}] (${provider}, thinking ${options.thinkingLevel}${turnUseSearch ? ', search' : ''}) thử ${modelsToTry.length} model: ${modelsToTry.join(' → ')}`);
 
     for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
       const model = modelsToTry[mIdx];
@@ -578,9 +692,12 @@ const streamWithFallback = async (
       for (let kIdx = 0; kIdx < keysForModel.length; kIdx++) {
         const keyToUse = keysForModel[kIdx];
         let retriedWithoutThinking = false;
+        let retriedWithoutTools = false;
 
         while (true) {
           let fullResponse = "";
+          let finishReason: string | undefined;
+          const attemptAbort = new AbortController();
           try {
             const ai = createGoogleAiClient(keyToUse, provider);
             const config = getGeminiGenerationConfig(
@@ -588,23 +705,52 @@ const streamWithFallback = async (
               {
                 systemInstruction: SYSTEM_INSTRUCTION,
                 maxOutputTokens: 65536,
-                ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+                ...(turnUseSearch && !retriedWithoutTools ? { tools: [{ googleSearch: {} }] } : {}),
               },
               { provider, thinkingLevel: options.thinkingLevel, omitThinkingConfig: retriedWithoutThinking }
             );
 
-            const response = await ai.models.generateContentStream({
-              model,
-              contents: [{ role: 'user', parts: [{ text: message }] }],
-              config,
-            });
+            const connectTimeout = createTimeout(FIRST_CHUNK_TIMEOUT_MS, `Kết nối tới ${model}`, () => attemptAbort.abort());
+            let response: any;
+            try {
+              response = await Promise.race([
+                ai.models.generateContentStream({
+                  model,
+                  contents: requestContents,
+                  config: { ...config, abortSignal: attemptAbort.signal },
+                }),
+                connectTimeout.promise,
+              ]);
+            } finally {
+              connectTimeout.clear();
+            }
 
-            for await (const chunk of response) {
-              if (chunk.text) {
-                const cleanText = sanitizeAIOutput(chunk.text);
-                onChunk(cleanText);
-                fullResponse += cleanText;
+            let receivedFirstChunk = false;
+            const totalTimeout = createTimeout(TOTAL_STREAM_TIMEOUT_MS, `Tổng thời gian stream từ ${model}`, () => attemptAbort.abort());
+            try {
+              const iterator = response[Symbol.asyncIterator]();
+              while (true) {
+                const timeoutMs = receivedFirstChunk ? INTER_CHUNK_TIMEOUT_MS : FIRST_CHUNK_TIMEOUT_MS;
+                const chunkTimeout = createTimeout(timeoutMs, `Chờ phản hồi từ ${model}`, () => attemptAbort.abort());
+                let chunkResult: IteratorResult<any>;
+                try {
+                  chunkResult = await Promise.race([iterator.next(), chunkTimeout.promise, totalTimeout.promise]);
+                } finally {
+                  chunkTimeout.clear();
+                }
+                if (chunkResult.done) break;
+                const chunk = chunkResult.value;
+                const reason = chunk?.candidates?.[0]?.finishReason;
+                if (reason) finishReason = String(reason);
+                if (chunk?.text) {
+                  receivedFirstChunk = true;
+                  const cleanText = sanitizeAIOutput(chunk.text);
+                  turnOnChunk(cleanText);
+                  fullResponse += cleanText;
+                }
               }
+            } finally {
+              totalTimeout.clear();
             }
 
             if (!fullResponse.trim()) {
@@ -616,11 +762,11 @@ const streamWithFallback = async (
               currentProvider = provider;
               emitKeyChanged(keyToUse, provider);
             }
-            console.log(`✅ [${options.label}] Thành công với ${model} (${apiKeyManager.maskKey(keyToUse)}), ${fullResponse.length} ký tự`);
-            return fullResponse;
+            console.log(`✅ [${turnLabel}] Thành công với ${model} (${apiKeyManager.maskKey(keyToUse)}), ${fullResponse.length} ký tự (finishReason=${finishReason || 'N/A'})`);
+            return { text: fullResponse, finishReason };
           } catch (error: any) {
             lastError = error;
-            console.error(`❌ [${options.label}] ${model} (${apiKeyManager.maskKey(keyToUse)}) thất bại:`, error?.message || error);
+            console.error(`❌ [${turnLabel}] ${model} (${apiKeyManager.maskKey(keyToUse)}) thất bại:`, error?.message || error);
 
             // Đã stream ra một phần: dừng và trả về phần đã có để tránh nhân đôi nội dung
             if (fullResponse.length > 0) {
@@ -634,6 +780,15 @@ const streamWithFallback = async (
             if (errorType === 'INVALID_ARGUMENT' && isThinkingConfigError(error) && !retriedWithoutThinking && !noThinkingModels.has(cacheK)) {
               noThinkingModels.add(cacheK);
               retriedWithoutThinking = true;
+              continue;
+            }
+            // Lỗi tools / Google Search Grounding trên Free Tier → thử lại không kèm tools
+            if (
+              turnUseSearch &&
+              !retriedWithoutTools &&
+              (isToolsConfigError(error) || errorType === 'PERMISSION_DENIED' || errorType === 'INVALID_ARGUMENT')
+            ) {
+              retriedWithoutTools = true;
               continue;
             }
 
@@ -664,7 +819,7 @@ const streamWithFallback = async (
                 preferredKey = nextKey;
                 emitFallbackEvent({
                   type: 'notice',
-                  label: options.label,
+                  label: turnLabel,
                   message: `🔑 Key ${apiKeyManager.maskKey(keyToUse)} ${FALLBACK_REASON_TEXT[errorType] || 'gặp lỗi'} trên ${model} — tự động xoay sang key dự phòng (${kIdx + 2}/${keysForModel.length})...`,
                 });
               }
@@ -691,7 +846,7 @@ const streamWithFallback = async (
           if (hasClientKey) {
             emitFallbackEvent({
               type: 'notice',
-              label: options.label,
+              label: turnLabel,
               message: `🛡️ Đang dùng kho key dự phòng bảo mật trên máy chủ (${model})...`,
             });
           }
@@ -700,22 +855,22 @@ const streamWithFallback = async (
             {
               systemInstruction: SYSTEM_INSTRUCTION,
               maxOutputTokens: 65536,
-              ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+              ...(turnUseSearch ? { tools: [{ googleSearch: {} }] } : {}),
             },
             { provider: 'gemini', thinkingLevel: options.thinkingLevel }
           );
-          const text = await callServerProxyStream(
+          const proxyRes = await callServerProxyStream(
             model,
-            [{ role: 'user', parts: [{ text: message }] }],
+            requestContents,
             config,
             (chunk) => {
               proxyAccumulated += chunk;
-              onChunk(chunk);
+              turnOnChunk(chunk);
             }
           );
-          if (text.trim()) {
-            console.log(`✅ [${options.label}] Thành công qua Server Proxy (${model}), ${text.length} ký tự`);
-            return text;
+          if (proxyRes.text.trim()) {
+            console.log(`✅ [${turnLabel}] Thành công qua Server Proxy (${model}), ${proxyRes.text.length} ký tự (finishReason=${proxyRes.finishReason || 'N/A'})`);
+            return proxyRes;
           }
         } catch (proxyError: any) {
           if (proxyAccumulated.length > 0) {
@@ -724,7 +879,7 @@ const streamWithFallback = async (
           lastError = proxyError;
           const pType = parseApiError(proxyError);
           if (pType === 'NOT_FOUND') unavailableModels.add(modelCacheKey(model, provider));
-          console.warn(`⚠️ [${options.label}] Server Proxy (${model}) thất bại (${pType}):`, proxyError?.message || proxyError);
+          console.warn(`⚠️ [${turnLabel}] Server Proxy (${model}) thất bại (${pType}):`, proxyError?.message || proxyError);
         }
       }
 
@@ -734,7 +889,7 @@ const streamWithFallback = async (
         const reasonKey = lastError ? parseApiError(lastError) : 'QUOTA_EXCEEDED';
         emitFallbackEvent({
           type: 'switch',
-          label: options.label,
+          label: turnLabel,
           from: model,
           to: nextModel,
           reason: FALLBACK_REASON_TEXT[reasonKey] || 'tạm hết lượt',
@@ -745,28 +900,109 @@ const streamWithFallback = async (
     throw lastError || new Error("Tất cả API key và model đều tạm không khả dụng. Vui lòng thêm key mới hoặc thử lại sau.");
   };
 
-  try {
+  const executeWithRpmWait = async (
+    requestContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>,
+    turnOnChunk: (text: string) => void,
+    turnUseSearch: boolean,
+    turnLabel: string
+  ): Promise<{ text: string; finishReason?: string }> => {
     try {
-      return await executePass();
+      return await executeSingleTurn(requestContents, turnOnChunk, turnUseSearch, turnLabel);
     } catch (firstError: any) {
       if (firstError instanceof PartialStreamError) throw firstError;
       // Tầng 4: Chờ ngắn có đếm ngược nếu chỉ dính giới hạn RPM ngắn (<= 35s)
       const errType = parseApiError(firstError);
       if (provider === 'gemini' && (errType === 'RATE_LIMIT' || errType === 'QUOTA_EXCEEDED')) {
-        const soonestMs = apiKeyManager.getSoonestCooldownMs(selectedModel, 'gemini');
+        const soonestMs = getSoonestCooldownAcrossModels(getOrderedModels(selectedModel, provider));
         if (soonestMs !== null && soonestMs > 0 && soonestMs <= MAX_AUTO_WAIT_RPM_MS) {
           const waitSec = Math.ceil(soonestMs / 1000);
           emitFallbackEvent({
             type: 'notice',
-            label: options.label,
+            label: turnLabel,
             message: `⏳ Đang chờ ${waitSec}s để giới hạn tốc độ (RPM) hồi phục rồi tự động thử lại...`,
           });
           await delay(soonestMs + 1000);
-          return await executePass();
+          return await executeSingleTurn(requestContents, turnOnChunk, turnUseSearch, turnLabel);
         }
       }
       throw firstError;
     }
+  };
+
+  try {
+    const baseContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [
+      { role: 'user', parts: [{ text: message }] },
+    ];
+    let { text: combinedText, finishReason } = await executeWithRpmWait(
+      baseContents,
+      onChunk,
+      useSearch,
+      options.label
+    );
+
+    // Tự động viết tiếp liền mạch (tối đa 2 vòng) nếu Chương 4 / Kết luận bị cắt do MAX_TOKENS hoặc ngắt giữa câu/bảng
+    for (let round = 1; round <= MAX_CONTINUATION_ROUNDS; round++) {
+      if (!shouldAutoContinueOutput(combinedText, finishReason)) break;
+      console.warn(`⚠️ [${options.label}] Nội dung bị cắt giữa chừng (finishReason=${finishReason || 'none'}), tự động viết tiếp vòng ${round}/${MAX_CONTINUATION_ROUNDS}...`);
+      emitFallbackEvent({
+        type: 'notice',
+        label: options.label,
+        message: `✍️ AI đang tự động viết tiếp cho trọn vẹn phần cuối (lượt ${round}/${MAX_CONTINUATION_ROUNDS})...`,
+      });
+
+      const tailExcerpt = combinedText.slice(-900);
+      const contPrompt = `Nội dung của bạn ở lượt ngay trước vừa bị ngắt giữa chừng tại đoạn cuối sau:\n"""\n${tailExcerpt}\n"""\n\nHãy VIẾT TIẾP NGAY TỪ CHỖ BỊ DỪNG cho đến khi hoàn thiện trọn vẹn toàn bộ mục đang viết (bao gồm đầy đủ bảng biểu, Phần III Kết luận, Kiến nghị và Tài liệu tham khảo nếu mục này yêu cầu). KHÔNG lặp lại nội dung đã viết trước đó, không thêm lời chào hay lời giải thích.`;
+      const contContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [
+        ...baseContents,
+        { role: 'model', parts: [{ text: combinedText }] },
+        { role: 'user', parts: [{ text: contPrompt }] },
+      ];
+
+      const OVERLAP_BUFFER_LEN = 160;
+      let contRaw = '';
+      let contFlushed = false;
+      let contDeltaTotal = '';
+
+      try {
+        const contRes = await executeWithRpmWait(
+          contContents,
+          (piece) => {
+            contRaw += piece;
+            if (!contFlushed) {
+              if (contRaw.length >= OVERLAP_BUFFER_LEN) {
+                const delta = computeContinuationDelta(combinedText, contRaw);
+                contFlushed = true;
+                if (delta) {
+                  contDeltaTotal += delta;
+                  onChunk(delta);
+                }
+              }
+            } else {
+              contDeltaTotal += piece;
+              onChunk(piece);
+            }
+          },
+          false,
+          `${options.label}:Continue${round}`
+        );
+
+        if (!contFlushed && contRaw.length > 0) {
+          const delta = computeContinuationDelta(combinedText, contRaw);
+          if (delta) {
+            contDeltaTotal += delta;
+            onChunk(delta);
+          }
+        }
+        if (!contDeltaTotal.trim()) break;
+        combinedText += contDeltaTotal;
+        finishReason = contRes.finishReason;
+      } catch (contErr: any) {
+        console.warn(`⚠️ [${options.label}] Không thể tự viết tiếp vòng ${round}, giữ nguyên phần đã tạo:`, contErr?.message || contErr);
+        break;
+      }
+    }
+
+    return combinedText;
   } finally {
     emitFallbackEvent({ type: 'done', label: options.label });
   }
@@ -901,7 +1137,7 @@ const generateContentWithResilience = async ({
     } catch (firstError: any) {
       const errType = parseApiError(firstError);
       if (activeProvider === 'gemini' && (errType === 'RATE_LIMIT' || errType === 'QUOTA_EXCEEDED')) {
-        const soonestMs = apiKeyManager.getSoonestCooldownMs(preferredModel, 'gemini');
+        const soonestMs = getSoonestCooldownAcrossModels(getOrderedModels(preferredModel, activeProvider));
         if (soonestMs !== null && soonestMs > 0 && soonestMs <= MAX_AUTO_WAIT_RPM_MS) {
           await delay(soonestMs + 1000);
           return await executePass();
@@ -919,7 +1155,7 @@ export interface StreamOptions {
   thinkingLevel?: ThinkingLevel;
 }
 
-/** Sinh nội dung chính của đề tài (dàn ý, chương); bật Google Search grounding với Gemini API. */
+/** Sinh nội dung chính của đề tài (dàn ý, chương); tắt Google Search Grounding để tránh lỗi 400/403/429 trên Free Tier. */
 export const sendMessageStream = (
   message: string,
   onChunk: (text: string) => void,
@@ -928,7 +1164,7 @@ export const sendMessageStream = (
   options: StreamOptions = {}
 ): Promise<string> =>
   streamWithFallback(message, onChunk, {
-    useSearch: true,
+    useSearch: false,
     thinkingLevel: options.thinkingLevel ?? ThinkingLevel.MEDIUM,
     model,
     provider,
